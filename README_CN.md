@@ -24,6 +24,8 @@
 - 🖥️ **广泛兼容** — 支持 VSCode、Cursor、JetBrains、Windows Terminal 等
 - 🔄 **标签页感知** — 支持 Windows Terminal 标签页精确切换
 - 🎨 **自动图标** — 自动提取调用应用的图标
+- 💬 **显示回复摘要** — 完成通知展示你的提问和 Claude 回复的开头
+- 🚨 **失败提醒** — 限流、额度、服务端错误等 API 失败会弹红色通知
 
 ---
 
@@ -35,6 +37,18 @@ claude plugin install claude-code-notify@claude-code-notify
 ```
 
 就这样。重启 Claude Code 即可自动生效。
+
+> 需要 Claude Code v2.1.139 或更高版本才能完整使用（失败通知需要 v2.1.78+，回复摘要需要 v2.1.47+）。
+
+### 设置
+
+启用插件时会提示以下选项，之后也可以在 `/config` 里修改：
+
+| 选项 | 默认 | 说明 |
+|------|------|------|
+| `play_sound` | 开 | 弹通知时播放提示音 |
+| `display_seconds` | 3 | 通知停留秒数（鼠标悬停时不会消失） |
+| `idle_reminder` | 开 | Claude 完成后约 60 秒仍未操作时再提醒一次 |
 
 ### WSL 权限修复
 
@@ -50,7 +64,7 @@ chmod +x ~/.claude/plugins/cache/claude-code-notify/claude-code-notify/*/notific
 
 ## 📖 使用方法
 
-Claude 回答结束后，右下角弹出通知：
+Claude 回答结束后，右下角弹出通知，标题是你的提问，正文是 Claude 回复的开头：
 
 | 操作 | 效果 |
 |------|------|
@@ -81,8 +95,9 @@ claude plugin uninstall claude-code-notify
 | Hook | 触发时机 | 动作 |
 |------|---------|------|
 | `UserPromptSubmit` | 发送消息时 | 保存当前窗口句柄、活动标签页、调用应用图标 |
-| `Stop` | Claude 完成时 | 显示"任务完成"通知（橙色边框） |
-| `Notification` | Claude 需要输入时（权限确认 / 空闲提示 / MCP 询问） | 根据场景显示对应标题的通知（黄色边框），例如"Permission Required"、"Claude is Waiting"、"MCP Asks" |
+| `Stop` | Claude 完成时 | 显示完成通知（橙色边框）：标题为你的提问，正文为 `last_assistant_message`；若还有后台任务或定时唤醒，标题改为 "Waiting on N background tasks" 等 |
+| `StopFailure` | 本轮因 API 错误结束（限流、额度、529 等） | 显示失败通知（红色边框），例如 "Rate Limited"、"Billing Error" |
+| `Notification` | Claude 需要输入或有状态变化 | 按 `notification_type` 显示对应通知：权限确认、空闲提示、MCP 表单/链接、后台会话（agent view）、额度自动续跑、mod 通知等；`auth_success` 这类纯回显的类型不弹 |
 | `PreToolUse`（`AskUserQuestion` \| `ExitPlanMode`） | Claude 提问或计划完成时 | 显示"Claude is Asking" / "Plan Ready for Approval"通知 |
 | `SessionEnd` | 会话结束时 | 清理该会话的状态文件 |
 | *点击通知* | — | 激活保存的窗口并切换到正确的标签页 |

@@ -24,6 +24,8 @@
 - 🖥️ **Wide Compatibility** — VSCode, Cursor, JetBrains, Windows Terminal, and more
 - 🔄 **Tab-Aware** — Supports Windows Terminal tab switching
 - 🎨 **Auto Icon** — Extracts the calling application's icon
+- 💬 **Reply Preview** — The done toast shows your prompt and the start of Claude's reply
+- 🚨 **Failure Alerts** — Rate limits, billing and server errors show a red toast
 
 ---
 
@@ -35,6 +37,18 @@ claude plugin install claude-code-notify@claude-code-notify
 ```
 
 That's it. Restart Claude Code and notifications will work automatically.
+
+> Requires Claude Code v2.1.139 or later for full functionality (failure toasts need v2.1.78+, reply preview needs v2.1.47+).
+
+### Options
+
+Claude Code asks for these when you enable the plugin; change them later in `/config`:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `play_sound` | on | Play a sound when a toast appears |
+| `display_seconds` | 3 | Seconds a toast stays before fading (hovering pauses it) |
+| `idle_reminder` | on | Remind you again when Claude has been waiting ~60s after finishing |
 
 ### WSL Permission Fix
 
@@ -50,7 +64,7 @@ This is the workaround from [issue #2](https://github.com/chuilishi/claude-code-
 
 ## 📖 Usage
 
-After Claude finishes responding, a notification appears:
+After Claude finishes responding, a notification appears with your prompt as the title and the start of Claude's reply as the message:
 
 | Action | Result |
 |--------|--------|
@@ -81,8 +95,9 @@ This project uses Claude Code's **plugin system** to register hooks automaticall
 | Hook | Trigger | Action |
 |------|---------|--------|
 | `UserPromptSubmit` | You send a message | Saves current window handle, active tab, and caller app icon |
-| `Stop` | Claude finishes | Shows "Task completed" notification (orange border) |
-| `Notification` | Claude needs input (permission / idle / MCP elicitation) | Shows context-aware notification (yellow border) with title like "Permission Required", "Claude is Waiting", "MCP Asks" |
+| `Stop` | Claude finishes | Shows a done toast (orange border): your prompt as title, `last_assistant_message` as message; if background tasks or scheduled wakeups are pending, the title says so (e.g. "Waiting on 2 background tasks") |
+| `StopFailure` | The turn ends on an API error (rate limit, billing, 529, ...) | Shows a failure toast (red border) such as "Rate Limited" or "Billing Error" |
+| `Notification` | Claude needs input or something changed | Picks a title per `notification_type`: permission, idle, MCP form / URL, background sessions (agent view), usage-limit auto-resume, mod notifications; echo-only types like `auth_success` are skipped |
 | `PreToolUse` (`AskUserQuestion` \| `ExitPlanMode`) | Claude asks a question or finishes a plan | Shows "Claude is Asking" / "Plan Ready for Approval" notification |
 | `SessionEnd` | Session ends | Cleans up the session's state file |
 | *Click notification* | — | Activates saved window and switches to the correct tab |

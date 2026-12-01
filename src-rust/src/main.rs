@@ -16,6 +16,13 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use json::HookInput;
+use toast::Kind;
+
+/// Longest text passed to the toast process. The toast ellipsizes to fit its
+/// width anyway; this only keeps the spawned command line short.
+const MAX_TEXT_CHARS: usize = 200;
+
 fn print_usage() {
     unsafe {
         let _ = windows::Win32::System::Console::AllocConsole();
@@ -25,6 +32,7 @@ fn print_usage() {
          ToastWindow.exe --save      Save window state (UserPromptSubmit hook)\n  \
          ToastWindow.exe --notify    Show task-completed notification (Stop hook)\n  \
          ToastWindow.exe --input     Show input-required notification (Notification / PreToolUse hooks)\n  \
+         ToastWindow.exe --failure   Show API-error notification (StopFailure hook)\n  \
          ToastWindow.exe --cleanup   Delete the session state file (SessionEnd hook)\n\n\
          All modes read session_id from stdin JSON for state file isolation."
     );
@@ -37,10 +45,9 @@ fn exe_path() -> String {
         .into_owned()
 }
 
-fn run_save_mode(immediate_hwnd: HWND) -> i32 {
-    let input = json::read_stdin_json();
-    let session_id = json::extract_string(&input, "session_id");
-    let prompt = json::extract_string(&input, "prompt");
+fn run_save_mode(input: &HookInput, immediate_hwnd: HWND) -> i32 {
+    let session_id = input.str("session_id");
+    let prompt = input.str("prompt");
 
     if session_id.is_empty() {
         debug_log!("No session_id, skipping save");
@@ -85,109 +92,208 @@ fn run_save_mode(immediate_hwnd: HWND) -> i32 {
     0
 }
 
-fn run_notify_mode(debug: bool) -> i32 {
-    let input = json::read_stdin_json();
-    let session_id = json::extract_string(&input, "session_id");
+/// A toast to show: border kind, title, message.
+#[derive(Debug, PartialEq)]
+struct Toast {
+    kind: Kind,
+    title: String,
+    message: String,
+}
+
+impl Toast {
+    fn new(kind: Kind, title: impl Into<String>, message: impl Into<String>) -> Toast {
+        Toast { kind, title: title.into(), message: message.into() }
+    }
+}
+
+/// Spawn a detached `--notify-show` process so the hook returns immediately.
+fn spawn_toast(session_id: &str, toast: &Toast, debug: bool) {
+    let mut cmd = format!(
+        "{} --notify-show --session {} --kind {} --title {} --message {}",
+        util::quote_arg(&exe_path()),
+        util::quote_arg(session_id),
+        toast.kind.as_str(),
+        util::quote_arg(&clean_text(&toast.title)),
+        util::quote_arg(&clean_text(&toast.message)),
+    );
+    if debug {
+        cmd.push_str(" --debug");
+    }
+    debug_log!("Spawning: {}", cmd);
+    spawn::spawn_detached(&cmd);
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { format!("{} {}", n, word) } else { format!("{} {}s", n, word) }
+}
+
+/// Stop hook: title is what you asked, message is Claude's reply.
+/// If background work will wake the session again, say so instead of "done".
+fn stop_toast(prompt: &str, reply: &str, background_tasks: usize, session_crons: usize) -> Toast {
+    let prompt = clean_text(prompt);
+    let reply = clean_text(reply);
+
+    let title = if background_tasks > 0 {
+        format!("Waiting on {}", plural(background_tasks, "background task"))
+    } else if session_crons > 0 {
+        format!("Paused · {}", plural(session_crons, "scheduled wakeup"))
+    } else if !prompt.is_empty() {
+        prompt.clone()
+    } else {
+        "Task Completed".to_string()
+    };
+
+    let message = if !reply.is_empty() {
+        reply
+    } else if !prompt.is_empty() && title != prompt {
+        prompt
+    } else {
+        "Task completed".to_string()
+    };
+
+    Toast::new(Kind::Done, title, message)
+}
+
+fn run_notify_mode(input: &HookInput, debug: bool) -> i32 {
+    let session_id = input.str("session_id");
 
     if session_id.is_empty() {
         debug_log!("No session_id for notify mode");
         return 1;
     }
 
-    debug_log!("Notify mode, session: {}", session_id);
-
-    let mut cmd = format!("\"{}\" --notify-show --session \"{}\"", exe_path(), session_id);
-    if debug {
-        cmd.push_str(" --debug");
-    }
-
-    debug_log!("Spawning: {}", cmd);
-    spawn::spawn_detached(&cmd);
+    let st = state::load_state(&session_id);
+    let toast = stop_toast(
+        &st.user_prompt,
+        &input.str("last_assistant_message"),
+        input.array_len("background_tasks"),
+        input.array_len("session_crons"),
+    );
+    debug_log!("Notify mode, session: {}, toast: {:?}", session_id, toast);
+    spawn_toast(&session_id, &toast, debug);
     0
 }
 
-fn run_input_mode(debug: bool) -> i32 {
-    let input = json::read_stdin_json();
-    let session_id = json::extract_string(&input, "session_id");
+/// Notification / PreToolUse hooks. `None` means no toast for this event.
+fn input_toast(input: &HookInput, idle_reminder: bool) -> Option<Toast> {
+    // PreToolUse: Claude is about to show a question or a plan.
+    match input.str("tool_name").as_str() {
+        "AskUserQuestion" => {
+            let q = input.first_question();
+            let msg = if q.is_empty() { "Claude is asking you a question".to_string() } else { q };
+            return Some(Toast::new(Kind::Input, "Claude is Asking", msg));
+        }
+        "ExitPlanMode" => {
+            return Some(Toast::new(
+                Kind::Input,
+                "Plan Ready for Approval",
+                "Claude proposes a plan — review and approve",
+            ));
+        }
+        _ => {}
+    }
+
+    // Notification hook.
+    let ntype = input.str("notification_type");
+    let message = input.str("message");
+    let given_title = input.str("title");
+    let msg_or = |fallback: &str| {
+        if message.is_empty() { fallback.to_string() } else { message.clone() }
+    };
+
+    let toast = match ntype.as_str() {
+        // Informational echoes that need nothing from the user.
+        "auth_success" | "elicitation_complete" | "elicitation_response" => return None,
+
+        "idle_prompt" if !idle_reminder => return None,
+        "idle_prompt" => Toast::new(Kind::Input, "Claude is Waiting", msg_or("Claude is waiting for your input")),
+        "permission_prompt" => Toast::new(Kind::Input, "Permission Required", msg_or("Claude needs your permission")),
+        "elicitation_dialog" => Toast::new(Kind::Input, "MCP Asks", msg_or("An MCP server needs your input")),
+        "elicitation_url_dialog" => Toast::new(Kind::Input, "MCP Asks You to Open a Link", msg_or("An MCP server wants you to open a URL")),
+        "agent_needs_input" => Toast::new(Kind::Input, "Background Agent Needs Input", msg_or("A background session is waiting on you")),
+        "agent_completed" => Toast::new(Kind::Done, "Background Agent Finished", msg_or("A background session finished")),
+        "quota_auto_resume_fired" => Toast::new(Kind::Done, "Resumed After Usage Limit", msg_or("Claude continued your task")),
+        "quota_auto_resume_stale" => Toast::new(Kind::Input, "Usage Limit Reset", msg_or("Press Enter to continue your task")),
+        "quota_auto_resume_disabled" => Toast::new(Kind::Error, "Auto-Resume Stopped", msg_or("Claude won't continue this task on its own")),
+        "auth_storage_failure" => Toast::new(Kind::Error, "Credentials Not Saved", msg_or("Signed in, but credentials couldn't be stored")),
+        "plugin_notification" => Toast::new(
+            Kind::Done,
+            if given_title.is_empty() { "Claude Code".to_string() } else { given_title.clone() },
+            msg_or(""),
+        ),
+        // Unknown / future types: trust the payload's own title if it has one.
+        _ => Toast::new(
+            Kind::Input,
+            if given_title.is_empty() { "Input Required".to_string() } else { given_title.clone() },
+            msg_or("Claude needs your input"),
+        ),
+    };
+    Some(toast)
+}
+
+fn run_input_mode(input: &HookInput, debug: bool) -> i32 {
+    let session_id = input.str("session_id");
 
     if session_id.is_empty() {
         debug_log!("No session_id for input mode");
         return 1;
     }
 
-    let notification_type = json::extract_string(&input, "notification_type");
-    let tool_name = json::extract_string(&input, "tool_name");
-
-    // Filter out non-actionable notification types (auth success, MCP elicitation echoes).
-    // These don't require user attention, so we skip the toast entirely.
-    if matches!(
-        notification_type.as_str(),
-        "auth_success" | "elicitation_complete" | "elicitation_response"
-    ) {
-        debug_log!(
-            "Skipping non-actionable notification_type: {}",
-            notification_type
-        );
-        return 0;
+    let idle_reminder = util::plugin_option_bool("idle_reminder", true);
+    match input_toast(&input, idle_reminder) {
+        Some(toast) => {
+            debug_log!("Input mode, session: {}, toast: {:?}", session_id, toast);
+            spawn_toast(&session_id, &toast, debug);
+        }
+        None => debug_log!(
+            "Skipping notification_type: {}",
+            input.str("notification_type")
+        ),
     }
-
-    // Decide title and message based on the actual scenario.
-    // Priority: PreToolUse tool_name > Notification notification_type > generic fallback.
-    let (title, message) = if tool_name == "AskUserQuestion" {
-        // Claude is proactively asking the user a question (with options UI).
-        let q = json::extract_first_question(&input);
-        let msg = if q.is_empty() {
-            "Claude is asking you a question".to_string()
-        } else {
-            q
-        };
-        ("Claude is Asking".to_string(), msg)
-    } else if tool_name == "ExitPlanMode" {
-        // Plan mode: Claude finished planning and wants user approval.
-        ("Plan Ready for Approval".to_string(), "Claude proposes a plan — review and approve".to_string())
-    } else {
-        let msg = json::extract_string(&input, "message");
-        let title = match notification_type.as_str() {
-            "permission_prompt" => "Permission Required",
-            "idle_prompt" => "Claude is Waiting",
-            "elicitation_dialog" => "MCP Asks",
-            _ => "Input Required",
-        };
-        let msg = if msg.is_empty() {
-            "Claude needs your input".to_string()
-        } else {
-            msg
-        };
-        (title.to_string(), msg)
-    };
-
-    debug_log!(
-        "Input mode, session: {}, tool: {}, type: {}, title: {}, message: {}",
-        session_id, tool_name, notification_type, title, message
-    );
-
-    let mut cmd = format!(
-        "\"{}\" --notify-show --input-mode --session \"{}\"",
-        exe_path(),
-        session_id
-    );
-    // Escape quotes in message and title (SPEC 16.2)
-    let escaped_msg = message.replace('"', "\\\"");
-    cmd.push_str(&format!(" --message \"{}\"", escaped_msg));
-    let escaped_title = title.replace('"', "\\\"");
-    cmd.push_str(&format!(" --title \"{}\"", escaped_title));
-    if debug {
-        cmd.push_str(" --debug");
-    }
-
-    debug_log!("Spawning: {}", cmd);
-    spawn::spawn_detached(&cmd);
     0
 }
 
-fn run_cleanup_mode() -> i32 {
-    let input = json::read_stdin_json();
-    let session_id = json::extract_string(&input, "session_id");
+/// StopFailure hook: the turn ended on an API error.
+fn failure_toast(error: &str, details: &str, last_message: &str) -> Toast {
+    let title = match error {
+        "rate_limit" => "Rate Limited",
+        "authentication_failed" | "oauth_org_not_allowed" => "Authentication Failed",
+        "account_on_hold" => "Account On Hold",
+        "billing_error" => "Billing Error",
+        "invalid_request" => "Invalid Request",
+        "model_not_found" => "Model Not Found",
+        "server_error" => "API Server Error",
+        "max_output_tokens" => "Output Token Limit Hit",
+        "cloud_credential_error" => "Cloud Credential Error",
+        _ => "Request Failed",
+    };
+    let message = [last_message, details, error]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("Claude stopped because of an API error");
+    Toast::new(Kind::Error, title, message)
+}
+
+fn run_failure_mode(input: &HookInput, debug: bool) -> i32 {
+    let session_id = input.str("session_id");
+
+    if session_id.is_empty() {
+        debug_log!("No session_id for failure mode");
+        return 1;
+    }
+
+    let toast = failure_toast(
+        &input.str("error"),
+        &input.str("error_details"),
+        &input.str("last_assistant_message"),
+    );
+    debug_log!("Failure mode, session: {}, toast: {:?}", session_id, toast);
+    spawn_toast(&session_id, &toast, debug);
+    0
+}
+
+fn run_cleanup_mode(input: &HookInput) -> i32 {
+    let session_id = input.str("session_id");
 
     if !session_id.is_empty() {
         debug_log!("Cleanup: deleting state for session {}", session_id);
@@ -204,47 +310,35 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
 
     debug_log!("NotifyShow mode, session: {}", args.session);
 
-    // 1. Load state from file
+    // 1. Load state from file (window to activate, tab, caller icon)
     let st = state::load_state(&args.session);
-    debug_log!("Loaded state: HWND={:?}, RuntimeId={}, IconPath={}, Prompt={}",
-        st.target_hwnd, st.wt_runtime_id, st.icon_path, st.user_prompt);
+    debug_log!("Loaded state: HWND={:?}, RuntimeId={}, IconPath={}",
+        st.target_hwnd, st.wt_runtime_id, st.icon_path);
 
-    // 2. Determine notification content (SPEC 14.1-14.2)
-    let (title, message) = if args.input_mode {
-        let msg = if !args.message.is_empty() {
-            args.message.clone()
-        } else {
-            "Claude needs your input".to_string()
-        };
-        let title = if !args.title.is_empty() {
-            args.title.clone()
-        } else {
-            "Input Required".to_string()
-        };
-        (title, msg)
+    // 2. Content is decided by the hook process and passed on the command line
+    let kind = Kind::parse(&args.kind);
+    let title = if args.title.is_empty() { "Claude Code".to_string() } else { args.title.clone() };
+    let message = if args.message.is_empty() {
+        match kind {
+            Kind::Input => "Claude needs your input".to_string(),
+            Kind::Error => "Something went wrong".to_string(),
+            Kind::Done => "Task completed".to_string(),
+        }
     } else {
-        let msg = if !st.user_prompt.is_empty() {
-            st.user_prompt.clone()
-        } else {
-            "Task completed".to_string()
-        };
-        ("Claude Code".to_string(), msg)
+        args.message.clone()
     };
+    debug_log!("Kind: {:?}, Title: {}, Message: {}", kind, title, message);
 
-    // 3. Sanitize message (SPEC 14.3)
-    let message = sanitize_message(&message);
-    debug_log!("Title: {}, Message: {}", title, message);
-
-    // 4. Discover assets
+    // 3. Discover assets
     let discovered = assets::discover_assets();
     debug_log!("Sound: {:?}, Font: {:?}, Icon: {:?}",
         discovered.sound_file, discovered.font_file, discovered.default_icon_path);
 
-    // 5. Extract icon from saved exe path
+    // 4. Extract icon from saved exe path
     let icon = assets::extract_icon(&st.icon_path);
     debug_log!("App icon: {:?}", icon);
 
-    // 6. Load custom font
+    // 5. Load custom font
     let font_family = if let Some(ref font_path) = discovered.font_file {
         assets::load_font(font_path).unwrap_or_else(|| "Segoe UI".to_string())
     } else {
@@ -252,14 +346,23 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
     };
     debug_log!("Font family: {}", font_family);
 
-    // 7. Play sound
-    assets::play_sound(&discovered.sound_file);
+    // 6. Play sound (userConfig: play_sound)
+    if util::plugin_option_bool("play_sound", true) {
+        assets::play_sound(&discovered.sound_file);
+    }
 
-    // 8. Show toast (blocks until closed)
+    // 7. Show toast (blocks until closed). userConfig: display_seconds
+    let display_ms = util::plugin_option("display_seconds")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| (s.min(600.0) * 1000.0) as u32)
+        .unwrap_or(0);
+
     toast::show_toast(toast::ToastParams {
         title,
         message,
-        input_mode: args.input_mode,
+        kind,
+        display_ms,
         font_family,
         icon,
         default_icon_path: discovered.default_icon_path.unwrap_or_default(),
@@ -268,7 +371,7 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
         wt_runtime_id: st.wt_runtime_id,
     });
 
-    // 9. Cleanup
+    // 8. Cleanup
     if !icon.is_invalid() {
         unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon); }
     }
@@ -279,17 +382,32 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
     0
 }
 
-fn sanitize_message(msg: &str) -> String {
-    // Replace newlines with space
-    let mut s: String = msg.chars().map(|c| {
-        if c == '\n' || c == '\r' { ' ' } else { c }
-    }).collect();
-
-    // Truncate at 35 chars + "..."
-    if s.chars().count() > 35 {
-        s = s.chars().take(35).collect::<String>() + "...";
+/// One-line, length-capped text for a toast: whitespace runs (including
+/// newlines) collapse to one space, and common Markdown markers are dropped.
+fn clean_text(msg: &str) -> String {
+    let stripped: String = msg.chars().filter(|c| !matches!(c, '`' | '*')).collect();
+    let collapsed = stripped
+        .split_whitespace()
+        .filter(|w| !w.chars().all(|c| c == '#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() > MAX_TEXT_CHARS {
+        collapsed.chars().take(MAX_TEXT_CHARS).collect::<String>() + "…"
+    } else {
+        collapsed
     }
-    s
+}
+
+/// Mode for a hook event, used when the exe is started without a mode flag.
+fn mode_for_event(event: &str) -> cli::Mode {
+    match event {
+        "UserPromptSubmit" => cli::Mode::Save,
+        "Stop" => cli::Mode::Notify,
+        "Notification" | "PreToolUse" => cli::Mode::Input,
+        "StopFailure" => cli::Mode::Failure,
+        "SessionEnd" => cli::Mode::Cleanup,
+        _ => cli::Mode::None,
+    }
 }
 
 fn main() {
@@ -306,15 +424,27 @@ fn main() {
     let args = cli::parse_args();
     log::init(args.debug);
 
-    let exit_code = match args.mode {
-        cli::Mode::Save => run_save_mode(immediate_hwnd),
-        cli::Mode::Notify => run_notify_mode(args.debug),
-        cli::Mode::Input => run_input_mode(args.debug),
-        cli::Mode::NotifyShow => run_notify_show_mode(&args),
-        cli::Mode::Cleanup => run_cleanup_mode(),
-        cli::Mode::None => {
-            print_usage();
-            1
+    let exit_code = if args.mode == cli::Mode::NotifyShow {
+        run_notify_show_mode(&args)
+    } else {
+        let input = HookInput::from_stdin();
+        // No mode flag: Claude Code before v2.1.139 ignores the hooks.json
+        // `args` field and starts the exe bare, so infer the mode from the event.
+        let mode = if args.mode == cli::Mode::None {
+            mode_for_event(&input.str("hook_event_name"))
+        } else {
+            args.mode
+        };
+        match mode {
+            cli::Mode::Save => run_save_mode(&input, immediate_hwnd),
+            cli::Mode::Notify => run_notify_mode(&input, args.debug),
+            cli::Mode::Input => run_input_mode(&input, args.debug),
+            cli::Mode::Failure => run_failure_mode(&input, args.debug),
+            cli::Mode::Cleanup => run_cleanup_mode(&input),
+            cli::Mode::NotifyShow | cli::Mode::None => {
+                print_usage();
+                1
+            }
         }
     };
 
@@ -322,4 +452,71 @@ fn main() {
         CoUninitialize();
     }
     std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_shows_prompt_and_reply() {
+        let t = stop_toast("fix the bug", "Fixed it.\n\n**Done**", 0, 0);
+        assert_eq!(t, Toast::new(Kind::Done, "fix the bug", "Fixed it. Done"));
+    }
+
+    #[test]
+    fn stop_without_reply_falls_back() {
+        assert_eq!(stop_toast("", "", 0, 0).title, "Task Completed");
+        assert_eq!(stop_toast("p", "", 0, 0).message, "Task completed");
+    }
+
+    #[test]
+    fn stop_with_background_work() {
+        let t = stop_toast("p", "r", 2, 0);
+        assert_eq!(t.title, "Waiting on 2 background tasks");
+        assert_eq!(t.message, "r");
+        assert_eq!(stop_toast("p", "", 0, 1).title, "Paused · 1 scheduled wakeup");
+        assert_eq!(stop_toast("p", "", 0, 1).message, "p");
+    }
+
+    #[test]
+    fn notification_types() {
+        let t = |j: &str| input_toast(&HookInput::parse(j), true);
+        assert!(t(r#"{"notification_type":"auth_success"}"#).is_none());
+        assert_eq!(t(r#"{"notification_type":"permission_prompt","message":"m"}"#).unwrap().title, "Permission Required");
+        assert_eq!(t(r#"{"notification_type":"quota_auto_resume_disabled"}"#).unwrap().kind, Kind::Error);
+        assert_eq!(t(r#"{"notification_type":"plugin_notification","title":"my-mod","message":"hi"}"#).unwrap().title, "my-mod");
+        assert_eq!(t(r#"{"notification_type":"brand_new_type","title":"X"}"#).unwrap().title, "X");
+        assert_eq!(t(r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#).unwrap().message, "Which?");
+        assert!(input_toast(&HookInput::parse(r#"{"notification_type":"idle_prompt"}"#), false).is_none());
+    }
+
+    #[test]
+    fn failure_titles() {
+        let t = failure_toast("rate_limit", "429", "API Error: Rate limit reached");
+        assert_eq!(t, Toast::new(Kind::Error, "Rate Limited", "API Error: Rate limit reached"));
+        assert_eq!(failure_toast("weird", "", "").message, "weird");
+        assert_eq!(failure_toast("", "", "").title, "Request Failed");
+    }
+
+    #[test]
+    fn clean_text_caps_length() {
+        let long = "a".repeat(500);
+        assert_eq!(clean_text(&long).chars().count(), MAX_TEXT_CHARS + 1);
+        assert_eq!(clean_text("## Title\n- item"), "Title - item");
+    }
+
+    #[test]
+    fn bare_exe_infers_mode_from_event() {
+        assert_eq!(mode_for_event("Stop"), cli::Mode::Notify);
+        assert_eq!(mode_for_event("StopFailure"), cli::Mode::Failure);
+        assert_eq!(mode_for_event("PreToolUse"), cli::Mode::Input);
+        assert_eq!(mode_for_event(""), cli::Mode::None);
+    }
+
+    #[test]
+    fn quoting_round_trips_tricky_text() {
+        assert_eq!(util::quote_arg(r#"a "b" c\"#), r#""a \"b\" c\\""#);
+        assert_eq!(util::quote_arg(r"C:\path\"), r#""C:\path\\""#);
+    }
 }

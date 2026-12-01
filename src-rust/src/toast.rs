@@ -26,6 +26,7 @@ const BORDER_WIDTH: i32 = 2;
 const COLOR_BG: u32 = 0x00333333;
 const COLOR_BORDER_NORMAL: u32 = 0x004B64B2;
 const COLOR_BORDER_INPUT: u32 = 0x0000CFCF;
+const COLOR_BORDER_ERROR: u32 = 0x003C3CE0;
 const COLOR_TITLE: u32 = 0x00FFFFFF;
 const COLOR_MESSAGE: u32 = 0x00CCCCCC;
 const COLOR_CLOSE: u32 = 0x00888888;
@@ -35,7 +36,45 @@ const TIMER_START_FADE: usize = 2;
 const TIMER_REPOSITION: usize = 3;
 const TIMER_CHECK_BOTTOM: usize = 4;
 
-const DISPLAY_MS: u32 = 3000;
+const DEFAULT_DISPLAY_MS: u32 = 3000;
+
+/// Display duration, kept outside the RefCell'd ToastState so it can be read
+/// while a ToastState borrow is held.
+static DISPLAY_MS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_DISPLAY_MS);
+
+fn display_ms() -> u32 {
+    DISPLAY_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Visual style of a toast (border color).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Task finished (orange border)
+    Done,
+    /// Claude needs user input (yellow border)
+    Input,
+    /// Something failed (red border)
+    Error,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Kind {
+        match s {
+            "input" => Kind::Input,
+            "error" => Kind::Error,
+            _ => Kind::Done,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Done => "done",
+            Kind::Input => "input",
+            Kind::Error => "error",
+        }
+    }
+}
 const FADE_MS: u32 = 1000;
 const INITIAL_ALPHA: u8 = 230;
 
@@ -51,7 +90,7 @@ struct ToastState {
     hwnd: HWND,
     title: String,
     message: String,
-    input_mode: bool,
+    kind: Kind,
     font_family: String,
     icon: HICON,
     default_icon_path: String,
@@ -339,7 +378,7 @@ unsafe extern "system" fn wnd_proc(
                             state.is_bottom_toast = true;
                         });
                         let _ = KillTimer(Some(hwnd), TIMER_CHECK_BOTTOM);
-                        SetTimer(Some(hwnd), TIMER_START_FADE, DISPLAY_MS, None);
+                        SetTimer(Some(hwnd), TIMER_START_FADE, display_ms(), None);
                     }
                 }
                 _ => {}
@@ -442,7 +481,7 @@ unsafe extern "system" fn wnd_proc(
                     state.is_bottom_toast = true;
                     let _ = KillTimer(Some(hwnd), TIMER_CHECK_BOTTOM);
                     if !state.mouse_inside {
-                        SetTimer(Some(hwnd), TIMER_START_FADE, DISPLAY_MS, None);
+                        SetTimer(Some(hwnd), TIMER_START_FADE, display_ms(), None);
                     }
                 });
             }
@@ -465,7 +504,7 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     // Resume: only start fade timer if bottom toast and mouse not inside
                     if state.is_bottom_toast && !state.mouse_inside {
-                        SetTimer(Some(hwnd), TIMER_START_FADE, DISPLAY_MS, None);
+                        SetTimer(Some(hwnd), TIMER_START_FADE, display_ms(), None);
                     }
                 }
             });
@@ -484,11 +523,11 @@ unsafe extern "system" fn wnd_proc(
 // --- Paint ---
 
 unsafe fn paint(hwnd: HWND) {
-    let (title, message, input_mode, font_family, icon, default_icon_path) = with_toast(|state| {
+    let (title, message, kind, font_family, icon, default_icon_path) = with_toast(|state| {
         (
             state.title.clone(),
             state.message.clone(),
-            state.input_mode,
+            state.kind,
             state.font_family.clone(),
             state.icon,
             state.default_icon_path.clone(),
@@ -504,8 +543,12 @@ unsafe fn paint(hwnd: HWND) {
     FillRect(hdc, &rect, bg);
     let _ = DeleteObject(HGDIOBJ(bg.0));
 
-    // Border (color depends on input mode)
-    let border_color = if input_mode { COLOR_BORDER_INPUT } else { COLOR_BORDER_NORMAL };
+    // Border (color depends on kind)
+    let border_color = match kind {
+        Kind::Done => COLOR_BORDER_NORMAL,
+        Kind::Input => COLOR_BORDER_INPUT,
+        Kind::Error => COLOR_BORDER_ERROR,
+    };
     let border = CreateSolidBrush(COLORREF(border_color));
     let borders = [
         RECT { left: 0, top: 0, right: WINDOW_WIDTH, bottom: BORDER_WIDTH },
@@ -558,7 +601,7 @@ unsafe fn paint(hwnd: HWND) {
     let mut title_rect = RECT { left: text_left, top: 15, right: WINDOW_WIDTH - 10, bottom: 40 };
     let mut title_buf = crate::util::encode_wide(&title);
     let title_len = title_buf.len() - 1; // exclude null terminator
-    DrawTextW(hdc, &mut title_buf[..title_len], &mut title_rect, DRAW_TEXT_FORMAT(0));
+    DrawTextW(hdc, &mut title_buf[..title_len], &mut title_rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(title_font.0));
 
@@ -569,7 +612,7 @@ unsafe fn paint(hwnd: HWND) {
     let mut msg_rect = RECT { left: text_left, top: 42, right: WINDOW_WIDTH - 10, bottom: WINDOW_HEIGHT - 10 };
     let mut msg_buf = crate::util::encode_wide(&message);
     let msg_len = msg_buf.len() - 1; // exclude null terminator
-    DrawTextW(hdc, &mut msg_buf[..msg_len], &mut msg_rect, DRAW_TEXT_FORMAT(0));
+    DrawTextW(hdc, &mut msg_buf[..msg_len], &mut msg_rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, old);
     let _ = DeleteObject(HGDIOBJ(msg_font.0));
 
@@ -603,7 +646,9 @@ unsafe fn paint(hwnd: HWND) {
 pub struct ToastParams {
     pub title: String,
     pub message: String,
-    pub input_mode: bool,
+    pub kind: Kind,
+    /// How long the toast stays before fading (0 = default)
+    pub display_ms: u32,
     pub font_family: String,
     pub icon: HICON,
     pub default_icon_path: String,
@@ -614,6 +659,10 @@ pub struct ToastParams {
 
 /// Show the toast notification window. Blocks until the window is closed.
 pub fn show_toast(params: ToastParams) {
+    if params.display_ms > 0 {
+        DISPLAY_MS.store(params.display_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     // Calculate fade step (SPEC 10.3)
     let fade_ticks = (FADE_MS / 16).max(1);
     let fade_step = ((INITIAL_ALPHA as u32 / fade_ticks) + 1).min(255) as u8;
@@ -629,7 +678,7 @@ pub fn show_toast(params: ToastParams) {
             hwnd: HWND::default(),
             title: params.title,
             message: params.message,
-            input_mode: params.input_mode,
+            kind: params.kind,
             font_family: params.font_family,
             icon: params.icon,
             default_icon_path: params.default_icon_path,
@@ -686,7 +735,7 @@ pub fn show_toast(params: ToastParams) {
         // Determine if bottom toast and start appropriate timer
         if is_bottom_toast_check(hwnd, taskbar_edge) {
             with_toast_mut(|state| state.is_bottom_toast = true);
-            SetTimer(Some(hwnd), TIMER_START_FADE, DISPLAY_MS, None);
+            SetTimer(Some(hwnd), TIMER_START_FADE, display_ms(), None);
         } else {
             with_toast_mut(|state| state.is_bottom_toast = false);
             SetTimer(Some(hwnd), TIMER_CHECK_BOTTOM, 200, None);

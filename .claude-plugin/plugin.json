@@ -1,11 +1,33 @@
 {
   "name": "claude-code-notify",
   "description": "Native Windows toast notifications for Claude Code with window activation",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": {
     "name": "chuilishi"
   },
   "homepage": "https://github.com/chuilishi/claude-code-notify",
   "repository": "https://github.com/chuilishi/claude-code-notify",
-  "license": "MIT"
+  "license": "MIT",
+  "userConfig": {
+    "play_sound": {
+      "type": "boolean",
+      "title": "Play sound",
+      "description": "Play a sound when a notification appears",
+      "default": true
+    },
+    "display_seconds": {
+      "type": "number",
+      "title": "Display seconds",
+      "description": "How long a notification stays before fading out",
+      "default": 3,
+      "min": 1,
+      "max": 60
+    },
+    "idle_reminder": {
+      "type": "boolean",
+      "title": "Idle reminder",
+      "description": "Remind you again when Claude has been waiting about 60 seconds after finishing",
+      "default": true
+    }
+  }
 }
