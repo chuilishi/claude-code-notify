@@ -104,7 +104,7 @@ claude plugin uninstall claude-code-notify
 
 ### 会话隔离
 
-每个 Claude Code 会话有唯一的 `session_id`（通过 stdin JSON 接收）。状态按会话存储在 `%TEMP%\claude-notify-{session_id}.txt`，多个 Claude 实例互不干扰。
+每个 Claude Code 会话有唯一的 `session_id`（通过 stdin JSON 接收）。状态按会话存储在 `%TEMP%\claude-notify-{session_id}.json`（没有触发 `SessionEnd` 的会话残留文件会在 7 天后自动清理），多个 Claude 实例互不干扰。
 
 ### Windows Terminal 标签页切换
 
@@ -124,18 +124,16 @@ claude plugin uninstall claude-code-notify
 
 ### 窗口激活
 
-Windows 限制了 `SetForegroundWindow()`——后台进程不能直接抢占焦点。本项目使用多种技术绕过限制：
+Windows 只允许"收到最后一次输入事件"的进程切换前台窗口。点击通知本身就是这次输入，所以直接调用 `SetForegroundWindow()` 即可，不需要任何抢焦点的技巧。万一 Windows 仍然拒绝，会临时关联前台线程的输入再重试一次。
 
-- `AllowSetForegroundWindow(ASFW_ANY)` 允许前台切换
-- ALT 键模拟技巧，满足 Windows 的焦点保护机制
-- 线程输入关联（`AttachThreadInput`）连接当前线程、前台线程和目标线程
-- 组合使用 `SetWindowPos` + `BringWindowToTop` + `SwitchToThisWindow` + `SetForegroundWindow` 确保可靠激活
+激活前会核对保存的窗口句柄是否仍属于原来的进程，句柄被系统回收复用时不会误激活无关窗口。
 
 ### 通知堆叠
 
 多个通知垂直堆叠（Telegram 风格），互不遮挡：
 
-- 所有通知共享类名 `ClaudeCodeToast`，通过 `EnumWindows` 相互发现
+- 所有通知共享类名 `ClaudeCodeToast`，通过 `EnumWindows` 相互发现；彼此之间用投递消息（PostMessage）通信，一个通知卡住不会拖累其他通知
+- 每个通知在窗口上记录自己的创建时间，位置由同一显示器上比它更早的通知数量决定，任意顺序关闭都能保持紧凑
 - 新通知出现在已有通知上方；某个关闭时，其他通知平滑下移
 - 只有最底部的通知启动自动消失计时器；上方的通知等待
 - 鼠标悬停在**任意**通知上，**所有**通知的计时器都会暂停
@@ -147,6 +145,7 @@ Windows 限制了 `SetForegroundWindow()`——后台进程不能直接抢占焦
 - 永远不会抢占当前窗口的焦点
 - 始终显示在所有窗口之上
 - 支持平滑的淡出动画（通过 Alpha 混合实现）
+- 按显示器 DPI 缩放（Per-Monitor DPI 感知），125% / 150% 缩放下依然清晰
 
 </details>
 

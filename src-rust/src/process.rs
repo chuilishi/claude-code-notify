@@ -3,6 +3,8 @@
 //! Walks up the process tree (max 10 levels) to find the first non-shell process,
 //! which is used to extract an icon for the toast notification.
 
+use std::collections::HashMap;
+
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
@@ -43,33 +45,27 @@ const KNOWN_APPS: &[&str] = &[
 
 /// Find the caller application's exe path by walking up the process tree.
 pub fn find_caller_exe_path() -> String {
+    let parents = parent_map();
     let mut pid = unsafe { GetCurrentProcessId() };
 
     for _ in 0..10 {
-        let parent_pid = get_parent_pid(pid);
-        if parent_pid == 0 || parent_pid == pid {
+        let Some(&parent) = parents.get(&pid) else { break };
+        if parent == 0 || parent == pid {
             break;
         }
+        pid = parent;
 
-        let exe_path = get_process_exe_path(parent_pid);
+        let exe_path = get_process_exe_path(pid);
         if exe_path.is_empty() {
-            pid = parent_pid;
             continue;
         }
-
-        let exe_name = file_name_without_ext(&exe_path).to_lowercase();
-
-        // Check known apps first (prefix-dash matching)
+        let exe_name = file_stem(&exe_path).to_lowercase();
         if is_known_app(&exe_name) {
             return exe_path;
         }
-
-        // Check skip list (exact match)
         if SKIP_LIST.contains(&exe_name.as_str()) {
-            pid = parent_pid;
             continue;
         }
-
         // Unknown but valid process - use it
         return exe_path;
     }
@@ -78,50 +74,35 @@ pub fn find_caller_exe_path() -> String {
 }
 
 fn is_known_app(exe_name: &str) -> bool {
-    for app in KNOWN_APPS {
-        if exe_name == *app || exe_name.starts_with(&format!("{}-", app)) {
-            return true;
-        }
-    }
-    false
+    KNOWN_APPS.iter().any(|app| {
+        exe_name == *app || exe_name.strip_prefix(app).is_some_and(|rest| rest.starts_with('-'))
+    })
 }
 
-fn get_parent_pid(pid: u32) -> u32 {
+/// pid -> parent pid for every running process, from one snapshot.
+fn parent_map() -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
     unsafe {
-        let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(h) => h,
-            Err(_) => return 0,
-        };
-
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return map };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                if entry.th32ProcessID == pid {
-                    let _ = CloseHandle(snapshot);
-                    return entry.th32ParentProcessID;
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
+        let mut ok = Process32FirstW(snapshot, &mut entry).is_ok();
+        while ok {
+            map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            ok = Process32NextW(snapshot, &mut entry).is_ok();
         }
-
         let _ = CloseHandle(snapshot);
-        0
     }
+    map
 }
 
 fn get_process_exe_path(pid: u32) -> String {
     unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => h,
-            Err(_) => return String::new(),
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
         };
-
         let mut buf = [0u16; 1024];
         let mut size = buf.len() as u32;
         let result = QueryFullProcessImageNameW(
@@ -131,7 +112,6 @@ fn get_process_exe_path(pid: u32) -> String {
             &mut size,
         );
         let _ = CloseHandle(handle);
-
         match result {
             Ok(_) => String::from_utf16_lossy(&buf[..size as usize]),
             Err(_) => String::new(),
@@ -139,13 +119,22 @@ fn get_process_exe_path(pid: u32) -> String {
     }
 }
 
-fn file_name_without_ext(path: &str) -> String {
-    let name = path
-        .rsplit(|c| c == '\\' || c == '/')
-        .next()
-        .unwrap_or(path);
-    match name.rfind('.') {
-        Some(pos) => name[..pos].to_string(),
-        None => name.to_string(),
+fn file_stem(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_app_matching() {
+        assert!(is_known_app("code"));
+        assert!(is_known_app("code-insiders"));
+        assert!(!is_known_app("codex"));
+        assert_eq!(file_stem(r"C:\Program Files\Microsoft VS Code\Code.exe"), "Code");
     }
 }

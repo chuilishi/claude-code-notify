@@ -1,100 +1,93 @@
-//! State file save/load/delete.
+//! Per-session state saved at prompt time and read when a toast is shown.
 //!
-//! State file: %TEMP%\claude-notify-{session_id}.txt
-//! Format: 4 lines (HWND, RuntimeId, caller exe path, user prompt)
+//! File: %TEMP%\claude-notify-{session_id}.json
 
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
-/// Data stored in and loaded from the state file.
+const PREFIX: &str = "claude-notify-";
+/// State files of sessions that ended without SessionEnd are removed after this.
+const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+
+#[derive(Serialize, Deserialize, Default)]
 pub struct State {
-    pub target_hwnd: HWND,
-    pub wt_hwnd: HWND,
+    /// Window that was in the foreground when the prompt was submitted.
+    hwnd: usize,
+    /// Process owning `hwnd`, to detect a recycled window handle.
+    pid: u32,
+    /// Selected Windows Terminal tab (UIA RuntimeId), if `hwnd` is WT.
     pub wt_runtime_id: String,
-    pub icon_path: String,
-    pub user_prompt: String,
+    /// Exe whose icon the toast shows (the terminal / editor).
+    pub caller_exe: String,
+    pub prompt: String,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            target_hwnd: HWND::default(),
-            wt_hwnd: HWND::default(),
-            wt_runtime_id: String::new(),
-            icon_path: String::new(),
-            user_prompt: String::new(),
+impl State {
+    pub fn new(hwnd: HWND, wt_runtime_id: String, caller_exe: String, prompt: String) -> State {
+        State { hwnd: hwnd.0 as usize, pid: window_pid(hwnd), wt_runtime_id, caller_exe, prompt }
+    }
+
+    /// The saved window if it still exists and belongs to the same process.
+    pub fn target_hwnd(&self) -> HWND {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let alive = self.hwnd != 0 && unsafe { IsWindow(Some(hwnd)).as_bool() } && window_pid(hwnd) == self.pid;
+        if alive { hwnd } else { HWND::default() }
+    }
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+pub fn path(session_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{PREFIX}{session_id}.json"))
+}
+
+pub fn save(session_id: &str, state: &State) {
+    if let Ok(json) = serde_json::to_vec(state) {
+        let _ = std::fs::write(path(session_id), json);
+    }
+    prune_stale();
+}
+
+/// Saved state, or an empty one if missing / unreadable.
+pub fn load(session_id: &str) -> State {
+    std::fs::read(path(session_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn delete(session_id: &str) {
+    let _ = std::fs::remove_file(path(session_id));
+    // Pre-1.2 state file
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("{PREFIX}{session_id}.txt")));
+}
+
+/// Remove state files (including pre-1.2 .txt ones) older than STALE_AFTER.
+fn prune_stale() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(PREFIX) && (name.ends_with(".json") || name.ends_with(".txt"))) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-/// Get the state file path for a session.
-pub fn state_file_path(session_id: &str) -> std::path::PathBuf {
-    let temp = std::env::temp_dir();
-    temp.join(format!("claude-notify-{}.txt", session_id))
-}
-
-/// Save state to the state file (4 lines).
-pub fn save_state(session_id: &str, hwnd: HWND, runtime_id: &str, icon_path: &str, prompt: &str) {
-    let path = state_file_path(session_id);
-    let hwnd_val = hwnd.0 as usize;
-    let content = format!("{}\n{}\n{}\n{}", hwnd_val, runtime_id, icon_path, prompt);
-    let _ = std::fs::write(&path, content);
-}
-
-/// Load state from the state file.
-pub fn load_state(session_id: &str) -> State {
-    let mut state = State::default();
-    let path = state_file_path(session_id);
-
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return state,
-    };
-
-    let lines: Vec<&str> = content.lines().collect();
-
-    // Line 1: HWND
-    if let Some(line) = lines.first() {
-        if let Ok(val) = line.trim().parse::<usize>() {
-            let hwnd = HWND(val as *mut _);
-            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                state.target_hwnd = hwnd;
-                // Check if this is Windows Terminal
-                let class = crate::util::get_class_name(hwnd);
-                if class == "CASCADIA_HOSTING_WINDOW_CLASS" {
-                    state.wt_hwnd = hwnd;
-                }
-            }
-        }
-    }
-
-    // Line 2: RuntimeId
-    if let Some(line) = lines.get(1) {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            state.wt_runtime_id = trimmed.to_string();
-        }
-    }
-
-    // Line 3: Caller exe path
-    if let Some(line) = lines.get(2) {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            state.icon_path = trimmed.to_string();
-        }
-    }
-
-    // Line 4: User prompt (may contain the rest of the file if there were newlines)
-    if lines.len() > 3 {
-        // Join remaining lines back (prompt may contain newlines)
-        state.user_prompt = lines[3..].join("\n");
-    }
-
-    state
-}
-
-/// Delete the state file for a session.
-pub fn delete_state(session_id: &str) {
-    let path = state_file_path(session_id);
-    let _ = std::fs::remove_file(&path);
 }

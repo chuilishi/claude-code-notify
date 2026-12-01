@@ -14,6 +14,7 @@ mod util;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use json::HookInput;
@@ -57,7 +58,7 @@ fn run_save_mode(input: &HookInput, immediate_hwnd: HWND) -> i32 {
     debug_log!("Session ID: {}", session_id);
     debug_log!("Prompt: {}", prompt);
 
-    // Use immediate_hwnd, fall back to GetForegroundWindow if invalid (SPEC 3.2)
+    // Prefer the window captured at process start; fall back to the current one.
     let hwnd = if !immediate_hwnd.is_invalid()
         && immediate_hwnd != HWND::default()
         && unsafe { IsWindow(Some(immediate_hwnd)).as_bool() }
@@ -75,7 +76,7 @@ fn run_save_mode(input: &HookInput, immediate_hwnd: HWND) -> i32 {
     let class = util::get_class_name(hwnd);
     debug_log!("Window class: {}", class);
 
-    if class == "CASCADIA_HOSTING_WINDOW_CLASS" {
+    if class == util::WT_WINDOW_CLASS {
         debug_log!("Detected Windows Terminal, capturing tab RuntimeId");
         runtime_id = uiautomation::get_selected_tab_runtime_id(hwnd);
         debug_log!("RuntimeId: {}", runtime_id);
@@ -85,9 +86,8 @@ fn run_save_mode(input: &HookInput, immediate_hwnd: HWND) -> i32 {
     let caller_path = process::find_caller_exe_path();
     debug_log!("Caller exe path: {}", caller_path);
 
-    // Save state
-    state::save_state(&session_id, hwnd, &runtime_id, &caller_path, &prompt);
-    debug_log!("State saved to {:?}", state::state_file_path(&session_id));
+    state::save(&session_id, &state::State::new(hwnd, runtime_id, caller_path, prompt));
+    debug_log!("State saved to {:?}", state::path(&session_id));
 
     0
 }
@@ -162,9 +162,9 @@ fn run_notify_mode(input: &HookInput, debug: bool) -> i32 {
         return 1;
     }
 
-    let st = state::load_state(&session_id);
+    let st = state::load(&session_id);
     let toast = stop_toast(
-        &st.user_prompt,
+        &st.prompt,
         &input.str("last_assistant_message"),
         input.array_len("background_tasks"),
         input.array_len("session_crons"),
@@ -240,7 +240,7 @@ fn run_input_mode(input: &HookInput, debug: bool) -> i32 {
     }
 
     let idle_reminder = util::plugin_option_bool("idle_reminder", true);
-    match input_toast(&input, idle_reminder) {
+    match input_toast(input, idle_reminder) {
         Some(toast) => {
             debug_log!("Input mode, session: {}, toast: {:?}", session_id, toast);
             spawn_toast(&session_id, &toast, debug);
@@ -297,7 +297,7 @@ fn run_cleanup_mode(input: &HookInput) -> i32 {
 
     if !session_id.is_empty() {
         debug_log!("Cleanup: deleting state for session {}", session_id);
-        state::delete_state(&session_id);
+        state::delete(&session_id);
     }
     0
 }
@@ -308,50 +308,39 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
         return 1;
     }
 
-    debug_log!("NotifyShow mode, session: {}", args.session);
-
-    // 1. Load state from file (window to activate, tab, caller icon)
-    let st = state::load_state(&args.session);
-    debug_log!("Loaded state: HWND={:?}, RuntimeId={}, IconPath={}",
-        st.target_hwnd, st.wt_runtime_id, st.icon_path);
-
-    // 2. Content is decided by the hook process and passed on the command line
-    let kind = Kind::parse(&args.kind);
-    let title = if args.title.is_empty() { "Claude Code".to_string() } else { args.title.clone() };
-    let message = if args.message.is_empty() {
-        match kind {
-            Kind::Input => "Claude needs your input".to_string(),
-            Kind::Error => "Something went wrong".to_string(),
-            Kind::Done => "Task completed".to_string(),
-        }
-    } else {
-        args.message.clone()
-    };
-    debug_log!("Kind: {:?}, Title: {}, Message: {}", kind, title, message);
-
-    // 3. Discover assets
-    let discovered = assets::discover_assets();
-    debug_log!("Sound: {:?}, Font: {:?}, Icon: {:?}",
-        discovered.sound_file, discovered.font_file, discovered.default_icon_path);
-
-    // 4. Extract icon from saved exe path
-    let icon = assets::extract_icon(&st.icon_path);
-    debug_log!("App icon: {:?}", icon);
-
-    // 5. Load custom font
-    let font_family = if let Some(ref font_path) = discovered.font_file {
-        assets::load_font(font_path).unwrap_or_else(|| "Segoe UI".to_string())
-    } else {
-        "Segoe UI".to_string()
-    };
-    debug_log!("Font family: {}", font_family);
-
-    // 6. Play sound (userConfig: play_sound)
-    if util::plugin_option_bool("play_sound", true) {
-        assets::play_sound(&discovered.sound_file);
+    // Per-monitor DPI awareness: the toast lays itself out in device pixels.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // 7. Show toast (blocks until closed). userConfig: display_seconds
+    let st = state::load(&args.session);
+    let kind = Kind::parse(&args.kind);
+    let title = if args.title.is_empty() { "Claude Code".to_string() } else { args.title.clone() };
+    let message = if !args.message.is_empty() {
+        args.message.clone()
+    } else {
+        match kind {
+            Kind::Input => "Claude needs your input",
+            Kind::Error => "Something went wrong",
+            Kind::Done => "Task completed",
+        }
+        .to_string()
+    };
+    debug_log!("Show: session={}, kind={:?}, title={}, message={}", args.session, kind, title, message);
+
+    let assets = assets::Assets::locate();
+    // Keep the fonts registered until the toast closes.
+    let title_font = assets.title_font().and_then(|p| assets::LoadedFont::load(&p));
+    let message_font = assets.body_font().and_then(|p| assets::LoadedFont::load(&p));
+    let family = |f: &Option<assets::LoadedFont>| {
+        f.as_ref().map_or(assets::FALLBACK_FONT.to_string(), |f| f.family.clone())
+    };
+    debug_log!("Fonts: title={}, message={}", family(&title_font), family(&message_font));
+
+    if util::plugin_option_bool("play_sound", true) {
+        assets::play_sound(assets.sound().as_deref());
+    }
+
     let display_ms = util::plugin_option("display_seconds")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s > 0.0)
@@ -363,22 +352,13 @@ fn run_notify_show_mode(args: &cli::Args) -> i32 {
         message,
         kind,
         display_ms,
-        font_family,
-        icon,
-        default_icon_path: discovered.default_icon_path.unwrap_or_default(),
-        target_hwnd: st.target_hwnd,
-        wt_hwnd: st.wt_hwnd,
-        wt_runtime_id: st.wt_runtime_id,
+        title_font: family(&title_font),
+        message_font: family(&message_font),
+        caller_exe: st.caller_exe.clone(),
+        default_icon: assets.default_icon(),
+        target: st.target_hwnd(),
+        wt_runtime_id: st.wt_runtime_id.clone(),
     });
-
-    // 8. Cleanup
-    if !icon.is_invalid() {
-        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon); }
-    }
-    if let Some(ref font_path) = discovered.font_file {
-        assets::unload_font(font_path);
-    }
-
     0
 }
 
@@ -398,6 +378,18 @@ fn clean_text(msg: &str) -> String {
     }
 }
 
+/// True when stdin is an interactive console (or missing) rather than a pipe.
+fn stdin_is_console() -> bool {
+    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN};
+    use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+        Ok(h) if !h.is_invalid() && !h.0.is_null() => {
+            matches!(unsafe { GetFileType(h) }, FILE_TYPE_CHAR | FILE_TYPE_UNKNOWN)
+        }
+        _ => true,
+    }
+}
+
 /// Mode for a hook event, used when the exe is started without a mode flag.
 fn mode_for_event(event: &str) -> cli::Mode {
     match event {
@@ -411,7 +403,7 @@ fn mode_for_event(event: &str) -> cli::Mode {
 }
 
 fn main() {
-    // CRITICAL: Capture foreground window IMMEDIATELY (SPEC 3.1)
+    // Capture the foreground window before anything else can change it.
     let immediate_hwnd = unsafe { GetForegroundWindow() };
 
     unsafe {
@@ -426,6 +418,10 @@ fn main() {
 
     let exit_code = if args.mode == cli::Mode::NotifyShow {
         run_notify_show_mode(&args)
+    } else if args.mode == cli::Mode::None && stdin_is_console() {
+        // Started by hand: there is no hook input to wait for.
+        print_usage();
+        1
     } else {
         let input = HookInput::from_stdin();
         // No mode flag: Claude Code before v2.1.139 ignores the hooks.json
@@ -442,8 +438,9 @@ fn main() {
             cli::Mode::Failure => run_failure_mode(&input, args.debug),
             cli::Mode::Cleanup => run_cleanup_mode(&input),
             cli::Mode::NotifyShow | cli::Mode::None => {
-                print_usage();
-                1
+                // A hook event this version doesn't handle: stay silent.
+                debug_log!("Nothing to do for event {:?}", input.str("hook_event_name"));
+                0
             }
         }
     };

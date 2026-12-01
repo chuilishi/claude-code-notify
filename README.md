@@ -104,7 +104,7 @@ This project uses Claude Code's **plugin system** to register hooks automaticall
 
 ### Session Isolation
 
-Each Claude Code session has a unique `session_id` (received via stdin JSON). State is stored per-session in `%TEMP%\claude-notify-{session_id}.txt`, so multiple Claude instances don't interfere with each other.
+Each Claude Code session has a unique `session_id` (received via stdin JSON). State is stored per-session in `%TEMP%\claude-notify-{session_id}.json` (files left behind by sessions that never sent `SessionEnd` are pruned after 7 days), so multiple Claude instances don't interfere with each other.
 
 ### Windows Terminal Tab Switching
 
@@ -124,18 +124,16 @@ The notification displays the icon of the app you're using (VSCode, Cursor, JetB
 
 ### Window Activation
 
-Windows restricts `SetForegroundWindow()` — a background process can't just steal focus. This project uses several techniques to work around it:
+Windows only lets a process take the foreground if it received the last input event. Clicking the toast is that event, so a plain `SetForegroundWindow()` works without focus-stealing tricks. If Windows still refuses, the toast attaches to the foreground thread's input once and retries.
 
-- `AllowSetForegroundWindow(ASFW_ANY)` to permit foreground changes
-- ALT key simulation trick to satisfy Windows' focus-stealing prevention
-- Thread input attachment (`AttachThreadInput`) between current, foreground, and target threads
-- Combined `SetWindowPos` + `BringWindowToTop` + `SwitchToThisWindow` + `SetForegroundWindow` for reliable activation
+The saved window handle is checked against the owning process id before activation, so a recycled handle never brings up an unrelated window.
 
 ### Toast Stacking
 
 Multiple notifications stack vertically (Telegram-style) without overlapping:
 
-- All toasts share the class name `ClaudeCodeToast` and discover each other via `EnumWindows`
+- All toasts share the class name `ClaudeCodeToast` and discover each other via `EnumWindows`; they coordinate with posted messages, so one stuck toast can't block the others
+- Each toast stores its creation time on its window; its slot is the number of older toasts on the same monitor, so the stack stays compact even when toasts close out of order
 - New toasts appear above existing ones; when one closes, others slide down smoothly
 - Only the bottom toast starts the auto-dismiss timer; upper toasts wait
 - Mouse hover over **any** toast pauses the timer for **all** toasts
@@ -147,6 +145,7 @@ Toasts are created with `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`, so t
 - Never steal focus from your current window
 - Stay on top of all windows
 - Support smooth fade-out animation via alpha blending
+- Scale with the monitor's DPI (per-monitor DPI aware), so they stay sharp at 125% / 150%
 
 </details>
 

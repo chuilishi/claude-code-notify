@@ -1,58 +1,39 @@
-//! Debug logging system.
+//! Debug log, enabled with --debug.
 //!
-//! When --debug is active, logs to stdout and to <exe_dir>\debug.log.
+//! The hook process and the toast process it spawns both append to
+//! %TEMP%\claude-notify-debug.log, each line tagged with the process id.
+//! Nothing goes to stdout: this is a GUI-subsystem exe without a console.
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::Mutex;
 
-struct Logger {
-    debug: bool,
-    log_path: Option<std::path::PathBuf>,
-}
+/// Start over once the log grows past this.
+const MAX_BYTES: u64 = 1024 * 1024;
 
-static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
+static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Initialize the logger. Call once at startup.
 pub fn init(debug: bool) {
-    let log_path = if debug {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let dir = exe.parent().unwrap_or(std::path::Path::new("."));
-        let path = dir.join("debug.log");
-        // Create/truncate with header
-        let _ = std::fs::write(&path, "=== ToastWindow Debug Log ===\n");
-        Some(path)
-    } else {
-        None
-    };
-
-    let _ = LOGGER.set(Mutex::new(Logger { debug, log_path }));
-}
-
-/// Log a message. Only outputs if --debug was specified.
-pub fn log(msg: &str) {
-    let Some(logger) = LOGGER.get() else { return };
-    let Ok(logger) = logger.lock() else { return };
-
-    if !logger.debug && logger.log_path.is_none() {
-        return;
-    }
-
-    // Debug output goes ONLY to the log file, never to stdout/console.
-    // AllocConsole() would create a visible CMD window for GUI subsystem apps,
-    // which is unacceptable for a notification tool.
-
-    if let Some(ref path) = logger.log_path {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
-            let _ = writeln!(f, "{}", msg);
+    let path = debug.then(|| std::env::temp_dir().join("claude-notify-debug.log"));
+    if let Some(p) = &path {
+        if std::fs::metadata(p).is_ok_and(|m| m.len() > MAX_BYTES) {
+            let _ = std::fs::remove_file(p);
         }
     }
+    let _ = LOG_PATH.set(path);
 }
 
-/// Convenience macro for formatted logging with [DEBUG] prefix.
+pub fn log(msg: &str) {
+    let Some(Some(path)) = LOG_PATH.get() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        // One write per line so lines from concurrent processes don't interleave.
+        let _ = f.write_all(format!("[{}] {}\n", std::process::id(), msg).as_bytes());
+    }
+}
+
 #[macro_export]
 macro_rules! debug_log {
     ($($arg:tt)*) => {
-        $crate::log::log(&format!("[DEBUG] {}", format!($($arg)*)))
+        $crate::log::log(&format!($($arg)*))
     };
 }

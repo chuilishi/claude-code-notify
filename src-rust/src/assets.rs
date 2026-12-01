@@ -1,176 +1,184 @@
-//! Asset discovery, font loading, icon extraction, and sound playback.
+//! Bundled assets (sound, fonts, default icon) and icon extraction.
+//!
+//! Assets live next to the exe:
+//!   assets/sound/notification.wav
+//!   assets/font/JetBrainsMono-ExtraBold.ttf   (title)
+//!   assets/font/JetBrainsMono-Regular.ttf     (message)
+//!   assets/img/claude.ico                     (fallback icon)
+
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::UI::Shell::ExtractIconExW;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Graphics::Gdi::{AddFontResourceExW, RemoveFontResourceExW, FR_PRIVATE};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::UI::Shell::SHDefExtractIconW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, LoadImageW, HICON, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONASTERISK,
+};
 
-const FR_PRIVATE: u32 = 0x10;
+use crate::util::encode_wide;
 
-/// Find the first file matching a pattern in a directory.
-/// e.g., find_first_file("C:\\dir", "*.wav")
-pub fn find_first_file(dir: &str, pattern: &str) -> Option<String> {
-    let search = format!("{}\\{}", dir, pattern);
-    let search_wide = crate::util::encode_wide(&search);
+pub const FALLBACK_FONT: &str = "Segoe UI";
 
-    unsafe {
-        let mut fd = WIN32_FIND_DATAW::default();
-        let handle = FindFirstFileW(PCWSTR(search_wide.as_ptr()), &mut fd);
-        match handle {
-            Ok(h) => {
-                let name_len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
-                let name = String::from_utf16_lossy(&fd.cFileName[..name_len]);
-                let _ = FindClose(h);
-                Some(format!("{}\\{}", dir, name))
-            }
-            Err(_) => None,
-        }
-    }
-}
-
-/// Get the directory containing the current executable.
-pub fn exe_dir() -> String {
-    std::env::current_exe()
-        .unwrap_or_default()
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Discover asset paths relative to the exe directory.
 pub struct Assets {
-    pub sound_file: Option<String>,
-    pub font_file: Option<String>,
-    pub default_icon_path: Option<String>,
+    dir: PathBuf,
 }
 
-pub fn discover_assets() -> Assets {
-    let dir = exe_dir();
-    let sound_dir = format!("{}\\assets\\sound", dir);
-    let font_dir = format!("{}\\assets\\fonts", dir);
-    let img_dir = format!("{}\\assets\\img", dir);
-
-    Assets {
-        sound_file: find_first_file(&sound_dir, "*.wav"),
-        font_file: find_first_file(&font_dir, "*.ttf")
-            .or_else(|| find_first_file(&font_dir, "*.otf")),
-        default_icon_path: find_first_file(&img_dir, "*.ico"),
+impl Assets {
+    /// Assets directory next to the running exe.
+    pub fn locate() -> Assets {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or(Path::new(".")).join("assets");
+        Assets { dir }
     }
-}
 
-/// Load a custom font file as a private font. Returns the derived font family name.
-pub fn load_font(font_path: &str) -> Option<String> {
-    let path_wide = crate::util::encode_wide(font_path);
-    let result = unsafe {
-        AddFontResourceExW(PCWSTR(path_wide.as_ptr()), FONT_RESOURCE_CHARACTERISTICS(FR_PRIVATE), None)
-    };
-    if result > 0 {
-        Some(derive_font_family(font_path))
-    } else {
-        None
+    fn existing(&self, rel: &str) -> Option<PathBuf> {
+        let p = self.dir.join(rel);
+        p.is_file().then_some(p)
     }
-}
 
-/// Remove a previously loaded private font.
-pub fn unload_font(font_path: &str) {
-    let path_wide = crate::util::encode_wide(font_path);
-    unsafe {
-        let _ = RemoveFontResourceExW(PCWSTR(path_wide.as_ptr()), FR_PRIVATE, None);
+    pub fn sound(&self) -> Option<PathBuf> {
+        self.existing("sound/notification.wav")
+    }
+
+    pub fn title_font(&self) -> Option<PathBuf> {
+        self.existing("font/JetBrainsMono-ExtraBold.ttf")
+    }
+
+    pub fn body_font(&self) -> Option<PathBuf> {
+        self.existing("font/JetBrainsMono-Regular.ttf")
+    }
+
+    pub fn default_icon(&self) -> Option<PathBuf> {
+        self.existing("img/claude.ico")
     }
 }
 
-/// Derive font family name from filename (SPEC 13.3).
-fn derive_font_family(path: &str) -> String {
-    // Extract filename without directory
-    let name = path
-        .rsplit(|c| c == '\\' || c == '/')
-        .next()
-        .unwrap_or(path);
-
-    // Remove extension
-    let name = match name.rfind('.') {
-        Some(pos) => &name[..pos],
-        None => name,
-    };
-
-    // Remove known suffixes
-    let suffixes = ["-Regular", "-Bold", "-Italic", "-Light", "-Medium"];
-    let mut name = name.to_string();
-    for suffix in &suffixes {
-        if let Some(pos) = name.find(suffix) {
-            name = name[..pos].to_string();
-            break;
-        }
-    }
-
-    // CamelCase split: insert space before uppercase that follows lowercase
-    let mut result = String::new();
-    let chars: Vec<char> = name.chars().collect();
-    for i in 0..chars.len() {
-        if i > 0 && chars[i].is_uppercase() && chars[i - 1].is_lowercase() {
-            result.push(' ');
-        }
-        result.push(chars[i]);
-    }
-
-    result
+/// A font file registered privately for this process; unregistered on drop.
+pub struct LoadedFont {
+    path: Vec<u16>,
+    /// GDI face name to pass to CreateFontW.
+    pub family: String,
 }
 
-/// Extract the large icon from an exe file (index 0).
-pub fn extract_icon(exe_path: &str) -> HICON {
-    if exe_path.is_empty() {
-        return HICON::default();
+impl LoadedFont {
+    pub fn load(path: &Path) -> Option<LoadedFont> {
+        let family = std::fs::read(path).ok().and_then(|d| ttf_family_name(&d))?;
+        let wide = encode_wide(&path.to_string_lossy());
+        let added = unsafe { AddFontResourceExW(PCWSTR(wide.as_ptr()), FR_PRIVATE, None) };
+        (added > 0).then_some(LoadedFont { path: wide, family })
     }
-
-    let path_wide = crate::util::encode_wide(exe_path);
-    let mut large = HICON::default();
-    let mut small = HICON::default();
-
-    unsafe {
-        let count = ExtractIconExW(
-            PCWSTR(path_wide.as_ptr()),
-            0,
-            Some(&mut large),
-            Some(&mut small),
-            1,
-        );
-
-        if count > 0 {
-            if !small.is_invalid() {
-                let _ = DestroyIcon(small);
-            }
-        }
-    }
-
-    large
 }
 
-/// Play a notification sound (SPEC 12.2).
-pub fn play_sound(wav_path: &Option<String>) {
-    use windows::Win32::Media::Audio::*;
-
-    if let Some(path) = wav_path {
-        let path_wide = crate::util::encode_wide(path);
+impl Drop for LoadedFont {
+    fn drop(&mut self) {
         unsafe {
-            let result = PlaySoundW(
-                PCWSTR(path_wide.as_ptr()),
-                None,
-                SND_FILENAME | SND_ASYNC,
-            );
-            if result.as_bool() {
-                return;
-            }
+            let _ = RemoveFontResourceExW(PCWSTR(self.path.as_ptr()), FR_PRIVATE.0, None);
         }
     }
+}
 
-    // Fallback: system beep
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBeep(utype: u32) -> i32;
+/// Family name GDI uses for a TrueType/OpenType font: name ID 1 from the
+/// `name` table, Windows platform (3), preferring US English.
+pub fn ttf_family_name(data: &[u8]) -> Option<String> {
+    let u16_at = |o: usize| data.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let u32_at = |o: usize| {
+        data.get(o..o + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+
+    let num_tables = u16_at(4)?;
+    let name_off = (0..num_tables)
+        .map(|i| 12 + 16 * i)
+        .find(|&rec| data.get(rec..rec + 4) == Some(b"name"))
+        .and_then(|rec| u32_at(rec + 8))?;
+
+    let count = u16_at(name_off + 2)?;
+    let strings = name_off + u16_at(name_off + 4)?;
+
+    let mut best: Option<(bool, String)> = None;
+    for i in 0..count {
+        let r = name_off + 6 + 12 * i;
+        let (platform, encoding, language, name_id) = (u16_at(r)?, u16_at(r + 2)?, u16_at(r + 4)?, u16_at(r + 6)?);
+        if platform != 3 || encoding != 1 || name_id != 1 {
+            continue;
+        }
+        let (len, off) = (u16_at(r + 8)?, u16_at(r + 10)?);
+        let raw = data.get(strings + off..strings + off + len)?;
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let name = String::from_utf16_lossy(&units);
+        let en_us = language == 0x409;
+        if best.as_ref().is_none_or(|(was_en, _)| en_us && !was_en) {
+            best = Some((en_us, name));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+/// An owned HICON, destroyed on drop.
+pub struct Icon(pub HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+
+/// Icon of an exe (index 0) at `size` px, so it isn't scaled up from 32px.
+pub fn extract_icon(exe_path: &str, size: i32) -> Option<Icon> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let wide = encode_wide(exe_path);
+    let mut icon = HICON::default();
+    let ok = unsafe {
+        SHDefExtractIconW(PCWSTR(wide.as_ptr()), 0, 0, Some(&mut icon), None, size as u32).is_ok()
+    };
+    (ok && !icon.is_invalid()).then_some(Icon(icon))
+}
+
+/// Load a .ico file at `size` px.
+pub fn load_icon_file(path: &Path, size: i32) -> Option<Icon> {
+    let wide = encode_wide(&path.to_string_lossy());
+    let handle = unsafe {
+        LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, size, size, LR_LOADFROMFILE).ok()?
+    };
+    let icon = HICON(handle.0);
+    (!icon.is_invalid()).then_some(Icon(icon))
+}
+
+/// Play the notification sound asynchronously, or the system beep without one.
+pub fn play_sound(wav: Option<&Path>) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME};
+
+    if let Some(path) = wav {
+        let wide = encode_wide(&path.to_string_lossy());
+        if unsafe { PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC) }.as_bool() {
+            return;
+        }
     }
     unsafe {
-        MessageBeep(0x40); // MB_ICONASTERISK
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_font_family_names() {
+        let bold = include_bytes!("../../notifications/assets/font/JetBrainsMono-ExtraBold.ttf");
+        let regular = include_bytes!("../../notifications/assets/font/JetBrainsMono-Regular.ttf");
+        assert_eq!(ttf_family_name(bold).as_deref(), Some("JetBrains Mono ExtraBold"));
+        assert_eq!(ttf_family_name(regular).as_deref(), Some("JetBrains Mono"));
+    }
+
+    #[test]
+    fn garbage_is_not_a_font() {
+        assert_eq!(ttf_family_name(b"not a font"), None);
+        assert_eq!(ttf_family_name(&[]), None);
     }
 }

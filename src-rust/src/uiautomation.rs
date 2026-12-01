@@ -1,116 +1,83 @@
-//! UI Automation COM interface for Windows Terminal tab detection.
+//! Windows Terminal tab tracking through UI Automation.
 //!
-//! Uses IUIAutomation to enumerate tabs, find the selected one,
-//! and capture/match its RuntimeId.
+//! A tab is identified by its UIA RuntimeId, which stays stable while the tab
+//! exists (also across reordering).
 
-use windows::core::*;
-use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::System::Ole::*;
-use windows::Win32::System::Variant::*;
+use windows::core::Result;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, SAFEARRAY};
+use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 
-/// Get the RuntimeId string of the currently selected WT tab.
-/// Returns empty string on failure.
+/// RuntimeId of the currently selected tab, or "" if it can't be determined.
 pub fn get_selected_tab_runtime_id(hwnd: HWND) -> String {
-    unsafe { get_selected_tab_runtime_id_inner(hwnd).unwrap_or_default() }
+    let find = || -> Result<String> {
+        for tab in tab_items(hwnd)? {
+            if selection_pattern(&tab).is_some_and(|p| unsafe { p.CurrentIsSelected() }.is_ok_and(|s| s.as_bool())) {
+                return runtime_id(&tab);
+            }
+        }
+        Ok(String::new())
+    };
+    find().unwrap_or_default()
 }
 
-unsafe fn get_selected_tab_runtime_id_inner(hwnd: HWND) -> Result<String> {
-    let automation: IUIAutomation = CoCreateInstance(
-        &CUIAutomation as *const GUID,
-        None,
-        CLSCTX_INPROC_SERVER,
-    )?;
+/// Select the tab with `target` RuntimeId. Returns whether it was found.
+pub fn select_tab_by_runtime_id(hwnd: HWND, target: &str) -> bool {
+    let find = || -> Result<bool> {
+        for tab in tab_items(hwnd)? {
+            if runtime_id(&tab).as_deref() == Ok(target) {
+                return Ok(selection_pattern(&tab).is_some_and(|p| unsafe { p.Select() }.is_ok()));
+            }
+        }
+        Ok(false)
+    };
+    find().unwrap_or(false)
+}
 
-    let element = automation.ElementFromHandle(hwnd)?;
+fn tab_items(hwnd: HWND) -> Result<Vec<IUIAutomationElement>> {
+    unsafe {
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let root = automation.ElementFromHandle(hwnd)?;
+        let is_tab = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TabItemControlTypeId.0),
+        )?;
+        let found = root.FindAll(TreeScope_Descendants, &is_tab)?;
+        (0..found.Length()?).map(|i| found.GetElement(i)).collect()
+    }
+}
 
-    // Create condition: ControlType == TabItem
-    let prop_id = UIA_ControlTypePropertyId;
-    let val = VARIANT::from(UIA_TabItemControlTypeId.0);
-    let condition = automation.CreatePropertyCondition(prop_id, &val)?;
+fn selection_pattern(tab: &IUIAutomationElement) -> Option<IUIAutomationSelectionItemPattern> {
+    unsafe { tab.GetCurrentPatternAs(UIA_SelectionItemPatternId).ok() }
+}
 
-    // Find all tab items
-    let tabs = element.FindAll(TreeScope_Descendants, &condition)?;
-    let count = tabs.Length()?;
+/// Owns a SAFEARRAY returned by UIA and destroys it on every path.
+struct SafeArray(*mut SAFEARRAY);
 
-    for i in 0..count {
-        let tab = tabs.GetElement(i)?;
-
-        // Check if this tab is selected
-        let pattern: Result<IUIAutomationSelectionItemPattern> =
-            tab.GetCurrentPatternAs(UIA_SelectionItemPatternId);
-        if let Ok(pattern) = pattern {
-            let selected = pattern.CurrentIsSelected()?;
-            if selected.as_bool() {
-                return get_runtime_id_string(&tab);
+impl Drop for SafeArray {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
             }
         }
     }
-
-    Ok(String::new())
 }
 
-/// Select a WT tab by matching its RuntimeId string.
-/// Returns true if the tab was found and selected.
-pub fn select_tab_by_runtime_id(hwnd: HWND, target_runtime_id: &str) -> bool {
-    unsafe { select_tab_inner(hwnd, target_runtime_id).unwrap_or(false) }
-}
-
-unsafe fn select_tab_inner(hwnd: HWND, target_runtime_id: &str) -> Result<bool> {
-    let automation: IUIAutomation = CoCreateInstance(
-        &CUIAutomation as *const GUID,
-        None,
-        CLSCTX_INPROC_SERVER,
-    )?;
-
-    let element = automation.ElementFromHandle(hwnd)?;
-
-    let prop_id = UIA_ControlTypePropertyId;
-    let val = VARIANT::from(UIA_TabItemControlTypeId.0);
-    let condition = automation.CreatePropertyCondition(prop_id, &val)?;
-
-    let tabs = element.FindAll(TreeScope_Descendants, &condition)?;
-    let count = tabs.Length()?;
-
-    for i in 0..count {
-        let tab = tabs.GetElement(i)?;
-        let rid = get_runtime_id_string(&tab).unwrap_or_default();
-
-        if rid == target_runtime_id {
-            let pattern: Result<IUIAutomationSelectionItemPattern> =
-                tab.GetCurrentPatternAs(UIA_SelectionItemPatternId);
-            if let Ok(pattern) = pattern {
-                let _ = pattern.Select();
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
-}
-
-unsafe fn get_runtime_id_string(element: &IUIAutomationElement) -> Result<String> {
-    let sa_ptr = element.GetRuntimeId()?;
-    if sa_ptr.is_null() {
+/// RuntimeId as dotted integers, e.g. "42.1234.4.17".
+fn runtime_id(element: &IUIAutomationElement) -> Result<String> {
+    let sa = SafeArray(unsafe { element.GetRuntimeId()? });
+    if sa.0.is_null() {
         return Ok(String::new());
     }
-
-    let lower = SafeArrayGetLBound(sa_ptr, 1)?;
-    let upper = SafeArrayGetUBound(sa_ptr, 1)?;
-
+    let (lower, upper) = unsafe { (SafeArrayGetLBound(sa.0, 1)?, SafeArrayGetUBound(sa.0, 1)?) };
     let mut parts = Vec::new();
     for i in lower..=upper {
         let mut val: i32 = 0;
-        SafeArrayGetElement(
-            sa_ptr,
-            &i as *const i32 as *const _,
-            &mut val as *mut i32 as *mut _,
-        )?;
+        unsafe { SafeArrayGetElement(sa.0, &i, &mut val as *mut i32 as *mut _)? };
         parts.push(val.to_string());
     }
-
-    SafeArrayDestroy(sa_ptr)?;
-
     Ok(parts.join("."))
 }
